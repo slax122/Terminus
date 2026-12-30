@@ -15,7 +15,7 @@ concurrency:
 jobs:
   build:
     if: github.repository == 'Revealer-team/Terminus' && github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, terminus-ios]
+    runs-on: macos-15
     timeout-minutes: 20
 
     steps:
