@@ -1,93 +1,121 @@
+
 name: Build Terminus IPA
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: terminus-${{ github.ref }}
+  group: terminus-build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    # Use a current macOS image and select the newest stable Xcode installed on it.
     runs-on: macos-15
     timeout-minutes: 60
 
     steps:
-      - name: Check out source
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select latest stable Xcode
-        uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: latest-stable
-
-      - name: Show build environment
+      - name: Show Xcode version
         run: |
-          set -euo pipefail
           xcodebuild -version
           xcodebuild -showsdks
-          xcodebuild -list -project Terminus.xcodeproj
 
-      - name: Resolve Swift package dependencies
+      - name: Extract animation frames
         run: |
           set -euo pipefail
+
+          if [ -f app/OverlayFrames.zip ]; then
+            cd app
+            unzip -o OverlayFrames.zip
+            cd ..
+
+          elif [ -d app/OverlayFrames ]; then
+            echo "Animation frames already extracted."
+
+          else
+            echo "ERROR: OverlayFrames.zip not found!"
+            exit 1
+          fi
+
+          test -f app/OverlayFrames/frame-000.png
+          test -f app/OverlayFrames/frame-136.png
+
+      - name: Verify project
+        run: |
+          set -euo pipefail
+
+          test -d Terminus.xcodeproj
+
+          xcodebuild \
+            -list \
+            -project Terminus.xcodeproj
+
+      - name: Resolve dependencies
+        run: |
           xcodebuild \
             -resolvePackageDependencies \
             -project Terminus.xcodeproj \
             -scheme Terminus
 
-      - name: Build unsigned iOS app
-        shell: bash
+      - name: Build Terminus
         run: |
           set -o pipefail
+
           xcodebuild \
             -project Terminus.xcodeproj \
             -scheme Terminus \
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
-            -derivedDataPath "$RUNNER_TEMP/TerminusDerivedData" \
+            -derivedDataPath "$RUNNER_TEMP/Terminus" \
             CODE_SIGNING_ALLOWED=NO \
-            clean build 2>&1 | tee "$RUNNER_TEMP/terminus-build.log"
+            clean build \
+            2>&1 | tee "$RUNNER_TEMP/build.log"
 
-      - name: Package unsigned IPA
+      - name: Package IPA
         if: success()
-        shell: bash
         run: |
           set -euo pipefail
-          APP="$RUNNER_TEMP/TerminusDerivedData/Build/Products/Release-iphoneos/Terminus.app"
 
-          if [[ ! -d "$APP" ]]; then
-            echo "Build completed but Terminus.app was not found at: $APP" >&2
-            find "$RUNNER_TEMP/TerminusDerivedData/Build/Products" -maxdepth 4 -print || true
-            exit 1
-          fi
+          APP="$RUNNER_TEMP/Terminus/Build/Products/Release-iphoneos/Terminus.app"
 
-          mkdir -p "$GITHUB_WORKSPACE/artifacts/Payload"
-          ditto "$APP" "$GITHUB_WORKSPACE/artifacts/Payload/Terminus.app"
-          (cd "$GITHUB_WORKSPACE/artifacts" && ditto -c -k --sequesterRsrc --keepParent Payload Terminus.ipa)
-          test -s "$GITHUB_WORKSPACE/artifacts/Terminus.ipa"
+          test -d "$APP"
 
-      - name: Upload unsigned IPA
+          mkdir -p artifacts/Payload
+
+          cp -R "$APP" artifacts/Payload/
+
+          cd artifacts
+
+          ditto -c -k --sequesterRsrc \
+            --keepParent Payload Terminus.ipa
+
+          rm -rf Payload
+
+          unzip -t Terminus.ipa
+
+      - name: Upload IPA
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: Terminus-unsigned-ipa
+          name: Terminus-unsigned
           path: artifacts/Terminus.ipa
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload build log
+      - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Terminus-build-diagnostics
-          path: ${{ runner.temp }}/terminus-build.log
+          name: Terminus-build-logs
+          path: ${{ runner.temp }}/build.log
           if-no-files-found: ignore
           retention-days: 14
