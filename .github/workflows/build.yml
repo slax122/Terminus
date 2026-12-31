@@ -1,110 +1,93 @@
-
 name: Build Terminus IPA
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: terminus-build-${{ github.ref }}
+  group: terminus-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
+    # Use a current macOS image and select the newest stable Xcode installed on it.
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
-      - name: Checkout repository
+      - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Show Xcode version
-        run: |
-          xcodebuild -version
-          xcodebuild -showsdks
+      - name: Select latest stable Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
 
-      - name: Verify project
+      - name: Show build environment
         run: |
           set -euo pipefail
-          test -d Terminus.xcodeproj
+          xcodebuild -version
+          xcodebuild -showsdks
           xcodebuild -list -project Terminus.xcodeproj
 
-      - name: Resolve dependencies
+      - name: Resolve Swift package dependencies
         run: |
+          set -euo pipefail
           xcodebuild \
             -resolvePackageDependencies \
             -project Terminus.xcodeproj \
             -scheme Terminus
 
-      - name: Build Terminus
+      - name: Build unsigned iOS app
+        shell: bash
         run: |
           set -o pipefail
-
           xcodebuild \
             -project Terminus.xcodeproj \
             -scheme Terminus \
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
-            -derivedDataPath "$RUNNER_TEMP/Terminus" \
+            -derivedDataPath "$RUNNER_TEMP/TerminusDerivedData" \
             CODE_SIGNING_ALLOWED=NO \
-            clean build | tee "$RUNNER_TEMP/build.log"
+            clean build 2>&1 | tee "$RUNNER_TEMP/terminus-build.log"
 
-      - name: Package IPA
+      - name: Package unsigned IPA
+        if: success()
+        shell: bash
         run: |
           set -euo pipefail
+          APP="$RUNNER_TEMP/TerminusDerivedData/Build/Products/Release-iphoneos/Terminus.app"
 
-          APP="$RUNNER_TEMP/Terminus/Build/Products/Release-iphoneos/Terminus.app"
-
-          if [ ! -d "$APP" ]; then
-            echo "Terminus.app was not generated!"
+          if [[ ! -d "$APP" ]]; then
+            echo "Build completed but Terminus.app was not found at: $APP" >&2
+            find "$RUNNER_TEMP/TerminusDerivedData/Build/Products" -maxdepth 4 -print || true
             exit 1
           fi
 
-          mkdir -p artifacts/Payload
+          mkdir -p "$GITHUB_WORKSPACE/artifacts/Payload"
+          ditto "$APP" "$GITHUB_WORKSPACE/artifacts/Payload/Terminus.app"
+          (cd "$GITHUB_WORKSPACE/artifacts" && ditto -c -k --sequesterRsrc --keepParent Payload Terminus.ipa)
+          test -s "$GITHUB_WORKSPACE/artifacts/Terminus.ipa"
 
-          cp -R "$APP" artifacts/Payload/
-
-          cd artifacts
-
-          ditto -c -k --sequesterRsrc \
-            --keepParent Payload Terminus.ipa
-
-          rm -rf Payload
-
-      - name: Upload IPA
+      - name: Upload unsigned IPA
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: Terminus-unsigned
+          name: Terminus-unsigned-ipa
           path: artifacts/Terminus.ipa
           if-no-files-found: error
           retention-days: 14
 
-      - name: Publish latest build
-        if: github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-
-          TAG="main-latest"
-          NOTES="Unsigned IPA from commit $GITHUB_SHA"
-
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              artifacts/Terminus.ipa --clobber
-
-            gh release edit "$TAG" \
-              --title "Latest Terminus build" \
-              --notes "$NOTES"
-          else
-            gh release create "$TAG" \
-              artifacts/Terminus.ipa \
-              --title "Latest Terminus build" \
-              --notes "$NOTES"
-          fi
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Terminus-build-diagnostics
+          path: ${{ runner.temp }}/terminus-build.log
+          if-no-files-found: ignore
+          retention-days: 14
